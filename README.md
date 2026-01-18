@@ -22,7 +22,7 @@ A Flask-based REST API for looking up vehicle auction data from bid.cars using V
 
 1. Clone the repository:
 ```bash
-git clone <https://github.com/AhsanRiaz786/bid.cars-api>
+git clone https://github.com/AhsanRiaz786/bid.cars-api
 cd bid.cars-api
 ```
 
@@ -196,10 +196,4 @@ bid.cars-api/
 └── .gitignore        # Git ignore rules
 ```
 
-## License
 
-[Add your license here]
-
-## Contributing
-
-[Add contribution guidelines if needed]
