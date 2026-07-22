@@ -49,3 +49,6 @@ htmlcov/
 # Deployment
 .vercel/
 .netlify/
+
+# Local archive (SQLite DB + photos)
+data/

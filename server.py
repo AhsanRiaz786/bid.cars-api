@@ -1,344 +1,258 @@
 #!/usr/bin/env python3
 """
-Flask API for VIN-based auction data lookup
-No proxies, no database - just direct scraping on demand
-"""
-from flask import Flask, request, jsonify
-from curl_cffi.requests import Session
-import re
-import logging
-from typing import Optional, Dict
-from parser import BidCarsParser
+Flask API for VIN-based auction data lookup.
 
-# Configure logging
+Cache-first: every lookup is served from the local SQLite archive when
+possible and only touches bid.cars for VINs we have never (or not recently)
+seen. Once a record is captured it is stored permanently, so a VIN listed
+today still resolves weeks or years later — even if the lot is removed
+upstream.
+"""
+import logging
+import re
+from functools import wraps
+
+from flask import Flask, jsonify, request, send_from_directory
+
+import config
+from photos import PhotoArchiver
+from service import UpstreamError, get_service
+
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s [%(levelname)s] %(message)s'
+    format='%(asctime)s [%(levelname)s] %(threadName)s %(message)s'
 )
 logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 
-# Initialize parser
-parser = BidCarsParser()
-
-# User agent for requests
-USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+VIN_RE = re.compile(r'^[A-HJ-NPR-Z0-9]{17}$')
 
 
-def lookup_vin(vin: str) -> Optional[Dict]:
-    """
-    Lookup VIN using bid.cars API
-    Returns: {"results": 1, "url": "https://bid.cars/en/lot/0-43890783/..."}
-    """
-    try:
-        api_url = f"https://bid.cars/app/search/en/vin-lot/{vin}/false"
-        
-        logger.info(f"Looking up VIN: {vin}")
-        logger.info(f"API URL: {api_url}")
-        
-        with Session(impersonate="chrome120") as session:
-            response = session.get(
-                api_url,
-                headers={'User-Agent': USER_AGENT},
-                timeout=10
-            )
-            
-            if response.status_code == 200:
-                data = response.json()
-                logger.info(f"API Response: {data}")
-                return data
-            else:
-                logger.error(f"API returned status {response.status_code}")
-                return None
-                
-    except Exception as e:
-        logger.error(f"VIN lookup failed: {type(e).__name__}: {str(e)}")
+def require_api_key(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if config.API_KEY:
+            supplied = request.headers.get('X-API-Key') or request.args.get('api_key')
+            if supplied != config.API_KEY:
+                return jsonify({'error': 'unauthorized',
+                                'message': 'Missing or invalid API key'}), 401
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def _clean_vin(raw: str):
+    vin = (raw or '').strip().upper()
+    if not VIN_RE.match(vin):
         return None
+    return vin
 
 
-def extract_lot_info(url: str) -> Optional[tuple]:
-    """
-    Extract prefix and lot_id from URL
-    Example: https://bid.cars/en/lot/0-43890783/... -> ('0', 43890783)
-    """
-    try:
-        match = re.search(r'/lot/(\d)-(\d+)', url)
-        if match:
-            prefix = match.group(1)
-            lot_id = int(match.group(2))
-            return (prefix, lot_id)
-        return None
-    except Exception as e:
-        logger.error(f"Error extracting lot info: {e}")
-        return None
+_photo_reader = None
 
 
-def scrape_lot(url: str, prefix: str, lot_id: int) -> Optional[Dict]:
-    """
-    Scrape the lot page and parse it
-    """
-    try:
-        logger.info(f"Scraping: {url}")
-        
-        with Session(impersonate="chrome120") as session:
-            response = session.get(
-                url,
-                headers={
-                    'User-Agent': USER_AGENT,
-                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                    'Accept-Language': 'en-US,en;q=0.9',
-                },
-                timeout=15
-            )
-            
-            if response.status_code == 200:
-                logger.info(f"Got HTML ({len(response.text)} bytes)")
-                
-                # Parse using your existing parser
-                data = parser.parse(response.text, lot_id, prefix)
-                
-                if data:
-                    logger.info(f"Parsed successfully: {data.get('year')} {data.get('make')} {data.get('model')}")
-                    
-                    # Convert datetime objects to strings for JSON
-                    if data.get('parsed_date'):
-                        data['parsed_date'] = str(data['parsed_date'])
-                    if data.get('sale_date'):
-                        data['sale_date'] = str(data['sale_date'])
-                    if data.get('auction_date'):
-                        data['auction_date'] = str(data['auction_date'])
-                    
-                    return data
-                else:
-                    logger.warning("Parser returned no data")
-                    return None
-                    
-            elif response.status_code == 410:
-                logger.warning("Lot archived (410)")
-                return {'error': 'archived', 'message': 'This lot has been archived'}
-            elif response.status_code == 404:
-                logger.warning("Lot not found (404)")
-                return {'error': 'not_found', 'message': 'Lot not found'}
-            else:
-                logger.error(f"HTTP {response.status_code}")
-                return {'error': 'http_error', 'status_code': response.status_code}
-                
-    except Exception as e:
-        logger.error(f"Scraping failed: {type(e).__name__}: {str(e)}")
-        return {'error': 'scrape_failed', 'message': str(e)}
+def _get_photo_reader() -> PhotoArchiver:
+    """Listing/serving-only archiver (never downloads, so no thread pool)."""
+    global _photo_reader
+    if _photo_reader is None:
+        _photo_reader = PhotoArchiver()
+    return _photo_reader
+
+
+def _archived_photos(vin: str):
+    """Relative URLs of locally archived photos, if any."""
+    if not config.ARCHIVE_PHOTOS:
+        return []
+    return [f'/api/photos/{vin}/{name}'
+            for name in _get_photo_reader().list_archived(vin)]
+
+
+def _found_response(outcome):
+    vin = outcome['vin']
+    data = outcome['data']
+    return {
+        'success': True,
+        'vin': vin,
+        'source': outcome['source'],
+        'lookup_url': data.get('url'),
+        'first_seen_at': outcome.get('first_seen_at'),
+        'updated_at': outcome.get('updated_at'),
+        'archived_photos': _archived_photos(vin),
+        'data': data,
+    }
 
 
 @app.route('/health', methods=['GET'])
 def health():
-    """Health check endpoint"""
-    return jsonify({
-        'status': 'ok',
-        'service': 'VIN Lookup API',
-        'version': '1.0'
-    })
+    return jsonify({'status': 'ok', 'service': 'VIN Lookup API', 'version': '2.0'})
 
 
 @app.route('/api/lookup', methods=['GET'])
+@require_api_key
 def lookup():
     """
-    Lookup auction data by VIN
-    
-    Query Parameters:
-        vin: Vehicle Identification Number (required)
-        
-    Returns:
-        JSON with auction data or error
-        
-    Example:
-        GET /api/lookup?vin=4JGDA5HB8HA881503
+    Lookup auction data by VIN (cache-first).
+
+    Query parameters:
+        vin      Vehicle Identification Number (required)
+        refresh  '1'/'true' to bypass caches and force a live scrape
     """
-    # Get VIN from query params
-    vin = request.args.get('vin', '').strip().upper()
-    
-    if not vin:
-        return jsonify({
-            'error': 'missing_vin',
-            'message': 'VIN parameter is required'
-        }), 400
-    
-    # Validate VIN format (17 characters, alphanumeric)
-    if not re.match(r'^[A-HJ-NPR-Z0-9]{17}$', vin):
+    vin = _clean_vin(request.args.get('vin', ''))
+    if vin is None:
         return jsonify({
             'error': 'invalid_vin',
             'message': 'VIN must be 17 alphanumeric characters (no I, O, Q)'
         }), 400
-    
-    logger.info(f"=== NEW REQUEST: VIN {vin} ===")
-    
-    # Step 1: Lookup VIN in bid.cars API
-    lookup_result = lookup_vin(vin)
-    
-    if not lookup_result:
+
+    force = request.args.get('refresh', '').lower() in ('1', 'true', 'yes')
+
+    try:
+        outcome = get_service().resolve(vin, force_refresh=force)
+    except UpstreamError as exc:
         return jsonify({
-            'error': 'lookup_failed',
-            'message': 'Failed to lookup VIN in bid.cars database',
-            'vin': vin
-        }), 500
-    
-    # Check if VIN was found
-    if lookup_result.get('results', 0) == 0:
-        return jsonify({
+            'error': 'upstream_error',
+            'message': f'bid.cars is currently unreachable and this VIN is not cached: {exc}',
+            'vin': vin,
+        }), 503
+
+    if not outcome['found']:
+        response = {
             'error': 'vin_not_found',
             'message': 'VIN not found in bid.cars database',
-            'vin': vin
-        }), 404
-    
-    # Step 2: Extract lot info from URL
-    lot_url = lookup_result.get('url')
-    if not lot_url:
-        return jsonify({
-            'error': 'no_url',
-            'message': 'No URL returned from lookup',
-            'vin': vin
-        }), 500
-    
-    lot_info = extract_lot_info(lot_url)
-    if not lot_info:
-        return jsonify({
-            'error': 'invalid_url',
-            'message': 'Could not extract lot information from URL',
-            'url': lot_url
-        }), 500
-    
-    prefix, lot_id = lot_info
-    logger.info(f"Found lot: {prefix}-{lot_id}")
-    
-    # Step 3: Scrape and parse the lot page
-    data = scrape_lot(lot_url, prefix, lot_id)
-    
-    if not data:
-        return jsonify({
-            'error': 'scrape_failed',
-            'message': 'Failed to scrape lot data',
             'vin': vin,
-            'url': lot_url
-        }), 500
-    
-    # Check if data contains an error
-    if 'error' in data:
-        return jsonify({
-            **data,
-            'vin': vin,
-            'url': lot_url
-        }), 500
-    
-    # Step 4: Return success with full data
-    logger.info(f"=== SUCCESS: {vin} ===")
-    
-    return jsonify({
-        'success': True,
-        'vin': vin,
-        'lookup_url': lot_url,
-        'data': data
-    }), 200
+            'source': outcome['source'],
+        }
+        if outcome.get('last_checked_at'):
+            response['last_checked_at'] = outcome['last_checked_at']
+        return jsonify(response), 404
+
+    return jsonify(_found_response(outcome)), 200
 
 
 @app.route('/api/batch', methods=['POST'])
+@require_api_key
 def batch_lookup():
     """
-    Batch lookup multiple VINs
-    
-    Request Body:
-        {
-            "vins": ["VIN1", "VIN2", ...]
-        }
-        
-    Returns:
-        JSON array with results for each VIN
+    Batch lookup. Body: {"vins": ["VIN1", ...], "refresh": false}
+    Duplicates are resolved once; order of results matches input.
     """
-    try:
-        body = request.get_json()
-        vins = body.get('vins', [])
-        
-        if not vins or not isinstance(vins, list):
-            return jsonify({
-                'error': 'invalid_request',
-                'message': 'Request must contain "vins" array'
-            }), 400
-        
-        if len(vins) > 100:
-            return jsonify({
-                'error': 'too_many_vins',
-                'message': 'Maximum 100 VINs per batch request'
-            }), 400
-        
-        results = []
-        
-        for vin in vins:
-            vin = vin.strip().upper()
-            
-            # Validate VIN
-            if not re.match(r'^[A-HJ-NPR-Z0-9]{17}$', vin):
-                results.append({
-                    'vin': vin,
-                    'error': 'invalid_vin',
-                    'message': 'Invalid VIN format'
-                })
-                continue
-            
-            logger.info(f"Processing batch VIN: {vin}")
-            
-            # Lookup
-            lookup_result = lookup_vin(vin)
-            if not lookup_result or lookup_result.get('results', 0) == 0:
-                results.append({
-                    'vin': vin,
-                    'error': 'not_found',
-                    'message': 'VIN not found'
-                })
-                continue
-            
-            # Extract lot info
-            lot_url = lookup_result.get('url')
-            lot_info = extract_lot_info(lot_url)
-            if not lot_info:
-                results.append({
-                    'vin': vin,
-                    'error': 'invalid_url',
-                    'message': 'Could not parse lot URL'
-                })
-                continue
-            
-            prefix, lot_id = lot_info
-            
-            # Scrape
-            data = scrape_lot(lot_url, prefix, lot_id)
-            if not data or 'error' in data:
-                results.append({
-                    'vin': vin,
-                    'error': 'scrape_failed',
-                    'message': 'Failed to scrape lot data',
-                    'url': lot_url
-                })
-                continue
-            
-            # Success
-            results.append({
-                'vin': vin,
-                'success': True,
-                'url': lot_url,
-                'data': data
-            })
-        
-        return jsonify({
-            'total': len(vins),
-            'successful': sum(1 for r in results if r.get('success')),
-            'failed': sum(1 for r in results if not r.get('success')),
-            'results': results
-        }), 200
-        
-    except Exception as e:
-        logger.error(f"Batch lookup error: {e}")
-        return jsonify({
-            'error': 'server_error',
-            'message': str(e)
-        }), 500
+    body = request.get_json(silent=True) or {}
+    vins = body.get('vins')
+    if not vins or not isinstance(vins, list):
+        return jsonify({'error': 'invalid_request',
+                        'message': 'Request must contain "vins" array'}), 400
+    if len(vins) > config.BATCH_MAX:
+        return jsonify({'error': 'too_many_vins',
+                        'message': f'Maximum {config.BATCH_MAX} VINs per batch request'}), 400
+
+    force = bool(body.get('refresh'))
+
+    cleaned = []
+    invalid = {}
+    for raw in vins:
+        vin = _clean_vin(str(raw))
+        if vin is None:
+            invalid[str(raw)] = {
+                'vin': str(raw).strip().upper(),
+                'error': 'invalid_vin',
+                'message': 'Invalid VIN format',
+            }
+        else:
+            cleaned.append(vin)
+
+    outcomes = {o['vin']: o for o in get_service().resolve_many(cleaned, force_refresh=force)}
+
+    results = []
+    for raw in vins:
+        key = str(raw).strip().upper()
+        if str(raw) in invalid:
+            results.append(invalid[str(raw)])
+            continue
+        outcome = outcomes[key]
+        if outcome.get('error'):
+            results.append({'vin': key, 'error': outcome['error'],
+                            'message': outcome.get('message', ''),
+                            'source': outcome['source']})
+        elif not outcome['found']:
+            results.append({'vin': key, 'error': 'not_found',
+                            'message': 'VIN not found', 'source': outcome['source']})
+        else:
+            entry = _found_response(outcome)
+            entry['url'] = entry.pop('lookup_url')
+            results.append(entry)
+
+    return jsonify({
+        'total': len(vins),
+        'successful': sum(1 for r in results if r.get('success')),
+        'failed': sum(1 for r in results if not r.get('success')),
+        'results': results,
+    }), 200
+
+
+@app.route('/api/records/<vin>', methods=['GET'])
+@require_api_key
+def get_record(vin):
+    """Read a record straight from the local archive — never scrapes."""
+    vin = _clean_vin(vin)
+    if vin is None:
+        return jsonify({'error': 'invalid_vin',
+                        'message': 'VIN must be 17 alphanumeric characters'}), 400
+    record = get_service().db.get_record(vin)
+    if not record:
+        return jsonify({'error': 'not_in_archive',
+                        'message': 'VIN has never been captured into the local archive',
+                        'vin': vin}), 404
+    return jsonify({
+        'success': True,
+        'vin': vin,
+        'source': 'archive',
+        'first_seen_at': record['first_seen_at'],
+        'updated_at': record['updated_at'],
+        'archived_photos': _archived_photos(vin),
+        'data': record['data'],
+    }), 200
+
+
+@app.route('/api/photos/<vin>', methods=['GET'])
+@require_api_key
+def list_photos(vin):
+    vin = _clean_vin(vin)
+    if vin is None:
+        return jsonify({'error': 'invalid_vin'}), 400
+    record = get_service().db.get_record(vin)
+    return jsonify({
+        'vin': vin,
+        'photo_urls': (record['data'].get('photo_urls') if record else []) or [],
+        'archived_photos': _archived_photos(vin),
+    }), 200
+
+
+@app.route('/api/photos/<vin>/<path:filename>', methods=['GET'])
+@require_api_key
+def serve_photo(vin, filename):
+    vin = _clean_vin(vin)
+    if vin is None:
+        return jsonify({'error': 'invalid_vin'}), 400
+    return send_from_directory(_get_photo_reader().vin_dir(vin), filename)
+
+
+@app.route('/api/stats', methods=['GET'])
+@require_api_key
+def stats():
+    """Usage and savings counters — how much work the cache is absorbing."""
+    payload = get_service().db.get_stats()
+    window = payload.get('last_30_days') or {}
+    saved = (window.get('cache_hits') or 0) + (window.get('negative_hits') or 0)
+    payload['upstream_requests_saved_last_30_days'] = saved
+    payload['config'] = {
+        'negative_ttl_hours': config.NEGATIVE_TTL_HOURS,
+        'refresh_pending_hours': config.REFRESH_PENDING_HOURS,
+        'refresh_not_sold_hours': config.REFRESH_NOT_SOLD_HOURS,
+        'min_request_interval': config.MIN_REQUEST_INTERVAL,
+        'archive_photos': config.ARCHIVE_PHOTOS,
+        'batch_max': config.BATCH_MAX,
+    }
+    return jsonify(payload), 200
 
 
 @app.errorhandler(404)
@@ -348,33 +262,22 @@ def not_found(e):
         'message': 'Endpoint not found',
         'available_endpoints': {
             'GET /health': 'Health check',
-            'GET /api/lookup?vin=VIN': 'Lookup single VIN',
-            'POST /api/batch': 'Batch lookup multiple VINs'
+            'GET /api/lookup?vin=VIN': 'Lookup single VIN (cache-first)',
+            'POST /api/batch': 'Batch lookup multiple VINs',
+            'GET /api/records/VIN': 'Read from local archive only (no scrape)',
+            'GET /api/photos/VIN': 'List photo URLs and archived files',
+            'GET /api/stats': 'Usage, cache hit rate, archive size',
         }
     }), 404
 
 
 @app.errorhandler(500)
 def server_error(e):
-    return jsonify({
-        'error': 'server_error',
-        'message': 'Internal server error'
-    }), 500
+    return jsonify({'error': 'server_error', 'message': 'Internal server error'}), 500
 
 
 if __name__ == '__main__':
-    logger.info("=" * 80)
-    logger.info("🚀 VIN Lookup API Starting")
-    logger.info("=" * 80)
-    logger.info("Endpoints:")
-    logger.info("  GET  /health              - Health check")
-    logger.info("  GET  /api/lookup?vin=VIN  - Lookup single VIN")
-    logger.info("  POST /api/batch           - Batch lookup")
-    logger.info("=" * 80)
-    
-    # Run Flask app
-    app.run(
-        host='0.0.0.0',
-        port=8000,
-        debug=True
-    )
+    logger.info('VIN Lookup API starting on port %d (auth %s, photo archive %s)',
+                config.PORT, 'ON' if config.API_KEY else 'OFF — set API_KEY in production',
+                'ON' if config.ARCHIVE_PHOTOS else 'OFF')
+    app.run(host='0.0.0.0', port=config.PORT, debug=False, threaded=True)
